@@ -1,0 +1,33 @@
+﻿item_id,name,available
+demo-audio-01,无线耳机,true
+demo-audio-02,桌面音箱,true
+demo-audio-03,便携录音笔,true
+demo-audio-04,耳机收纳包,true
+demo-audio-05,USB 麦克风,true
+demo-audio-06,头戴耳机,true
+demo-audio-07,蓝牙接收器,true
+demo-audio-08,麦克风支架,true
+demo-desk-01,机械键盘,true
+demo-desk-02,无线鼠标,true
+demo-desk-03,桌面理线器,true
+demo-desk-04,显示器支架,true
+demo-desk-05,数位板,true
+demo-desk-06,笔记本支架,true
+demo-desk-07,鼠标垫,true
+demo-desk-08,USB 扩展坞,true
+demo-outdoor-01,户外背包,true
+demo-outdoor-02,保温水壶,true
+demo-outdoor-03,露营灯,true
+demo-outdoor-04,折叠椅,true
+demo-outdoor-05,登山杖,true
+demo-outdoor-06,防水收纳袋,true
+demo-outdoor-07,运动水杯,true
+demo-outdoor-08,野餐垫,true
+demo-home-01,抽屉整理盒,true
+demo-home-02,衣物收纳袋,true
+demo-home-03,可叠放收纳箱,true
+demo-home-04,挂式收纳架,true
+demo-home-05,分隔板,true
+demo-home-06,桌面置物架,true
+demo-home-07,储物篮,true
+demo-home-08,收纳推车,true

@@ -14,6 +14,16 @@ try {
     try {
         & $pythonPath -X utf8 -m app.cli init
         if ($LASTEXITCODE -ne 0) { throw '数据库初始化失败，请检查 backend/.env。' }
+        $recConfig = @'
+import json
+from app.config import ROOT, Settings
+s = Settings()
+print(json.dumps([
+    str(s.recommender_python or ROOT.parent / "recommendation/.venv/Scripts/python.exe"),
+    str((s.instance_dir / "recommendation").resolve()),
+]))
+'@ | & $pythonPath -X utf8 - | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw '无法读取推荐服务配置。' }
     } finally { Pop-Location }
     $pidPath = Join-Path $instanceRoot 'processes.json'
     if (Test-Path -LiteralPath $pidPath) {
@@ -31,6 +41,22 @@ try {
     $records += @{ id=$apiProcess.Id; executable=$pythonPath; marker='app.main:app'; name='API' }
     $workerProcess = Start-Process -FilePath $pythonPath -ArgumentList @('-X','utf8','-m','app.worker') -WorkingDirectory $backendRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $instanceRoot 'worker.stdout.log') -RedirectStandardError (Join-Path $instanceRoot 'worker.stderr.log') -PassThru
     $records += @{ id=$workerProcess.Id; executable=$pythonPath; marker='app.worker'; name='Worker' }
+    $recPython = $recConfig[0]
+    if (Test-Path -LiteralPath $recPython -PathType Leaf) {
+        $recPython = (Resolve-Path -LiteralPath $recPython).Path
+        $priorRecPython = $env:RECOMMENDER_PYTHON
+        try {
+            $env:RECOMMENDER_PYTHON = $recPython
+            $trainProcess = Start-Process -FilePath $pythonPath -ArgumentList @('-X','utf8','-m','app.worker','--training') -WorkingDirectory $backendRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $instanceRoot 'training.stdout.log') -RedirectStandardError (Join-Path $instanceRoot 'training.stderr.log') -PassThru
+            $records += @{ id=$trainProcess.Id; executable=$pythonPath; marker='app.worker --training'; name='Training' }
+        } finally { $env:RECOMMENDER_PYTHON = $priorRecPython }
+        if (-not (Get-NetTCPConnection -State Listen -LocalPort 9001 -ErrorAction SilentlyContinue)) {
+            $recProcess = Start-Process -FilePath $recPython -ArgumentList @('-X','utf8','-m','recommendation.http_service','--trained-models',('"' + $recConfig[1] + '"')) -WorkingDirectory $projectRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $instanceRoot 'recommendation.stdout.log') -RedirectStandardError (Join-Path $instanceRoot 'recommendation.stderr.log') -PassThru
+            $records += @{ id=$recProcess.Id; executable=$recPython; marker='recommendation.http_service'; name='Recommendation' }
+        }
+    } else {
+        Write-Warning '训练任务需要推荐 Python 环境，请按 backend/README.md 配置。'
+    }
     if (-not $SkipFrontend -and -not (Get-NetTCPConnection -State Listen -LocalPort 5173 -ErrorAction SilentlyContinue)) {
         $nodePath = (Get-Command node.exe).Source
         $frontendRoot = Join-Path $projectRoot 'frontend'

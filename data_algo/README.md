@@ -82,34 +82,31 @@ data_algo/
 
 ## 三、快速开始
 
-在 `data_algo/` 目录下执行：
+先按[数据来源说明](../data/README.md)下载天池 220316 数据，把解压后的 `2019-Oct.csv` 和 `2019-Nov.csv` 放入仓库根目录的 `data/raw/`。确认 `python --version` 显示 Python 3.12，再从仓库根目录在 PowerShell 执行以下命令：
 
-```bash
-# 1. 创建虚拟环境（只需一次）
+```powershell
+cd data_algo
 python -m venv .venv
+./.venv/Scripts/python.exe -m pip install -r requirements.txt
 
-# 2. 安装依赖（国内建议用清华镜像）
-.venv/Scripts/python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+# 扫描原始文件，按用户抽取约 1%，输出训练 Parquet 和质量报告
+./.venv/Scripts/python.exe -m data_algo.cli build-sample --engine duckdb --per-mille 10
 
-# 3. 运行测试
-.venv/Scripts/python -m pytest
+# 从训练 Parquet 生成网站入库文件
+./.venv/Scripts/python.exe -m data_algo.cli export-website
+```
 
-# 4. 全量扫描 + 按 1% 用户抽样（DuckDB，约 3-4 分钟）
-.venv/Scripts/python -m data_algo.cli build-sample --engine duckdb --per-mille 10
+macOS / Linux 可用 `python3.12` 创建虚拟环境，后续命令中的解释器路径改为 `./.venv/bin/python`。
 
-# 5. 计算全部统计并导出 JSON
-.venv/Scripts/python -m data_algo.cli analytics
+生成的训练数据在 `../data/processed/events_sample.parquet`，网站入库文件在 `../data/exports/website_events.csv`。用 `export-website --output ../data/exports/website_events.parquet` 可改为 Parquet。仓库提交的是质量报告和聚合统计快照，真实数据文件需要在本地按上述步骤生成。
 
-# 6. 查看某个用户的画像
-.venv/Scripts/python -m data_algo.cli profile --user-id 123456
+如需运行测试或查看离线结果，继续在 `data_algo/` 目录执行：
 
-# 7. 查看抽样数据概况
-.venv/Scripts/python -m data_algo.cli info
-
-# 8. 导出网站标准入库文件（五列；也可把 --output 改成 .parquet）
-.venv/Scripts/python -m data_algo.cli export-website \
-  --input ../data/processed/events_sample.parquet \
-  --output ../data/exports/website_events.csv
+```powershell
+./.venv/Scripts/python.exe -m pytest
+./.venv/Scripts/python.exe -m data_algo.cli info
+./.venv/Scripts/python.exe -m data_algo.cli analytics
+./.venv/Scripts/python.exe -m data_algo.cli profile --user-id 123456
 ```
 
 默认会按顺序查找：
@@ -118,9 +115,8 @@ python -m venv .venv
 
 如果文件在别处，用 `--inputs` 指定：
 
-```bash
-.venv/Scripts/python -m data_algo.cli build-sample \
-  --inputs /path/to/2019-Oct.csv /path/to/2019-Nov.csv
+```powershell
+./.venv/Scripts/python.exe -m data_algo.cli build-sample --inputs 'D:/dataset/2019-Oct.csv' 'D:/dataset/2019-Nov.csv'
 ```
 
 ---
@@ -131,7 +127,7 @@ python -m venv .venv
 - 同一个 user_id 用 `user_id % 1000 < per_mille` 稳定分组，`--per-mille 10` 约为 1% 用户；
 - 被抽中的用户保留其在 10-11 月的**完整行为历史**，避免“历史碎片化”；
 - 随机种子固定（默认 `20261116`），结果可复现；
-- 非数字 user_id 会用带种子的 blake2b 散列，保证同样可复现；
+- 非数字 user_id 用带种子的散列分组。DuckDB 使用 `hash`，pandas 使用 `blake2b`，复现实验时应使用同一引擎和种子；
 - 抽样结果写入 `data/processed/events_sample.parquet`，元信息写入 `outputs/sample_meta.json`。
 
 为什么不全量训练？

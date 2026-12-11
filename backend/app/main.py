@@ -1,21 +1,23 @@
 import logging
 import uuid
+from time import perf_counter
 
 from clickhouse_connect.driver.exceptions import ClickHouseError
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
 
 from . import api, auth
 from .analytics import Analytics
+from .catalog import CATALOG_LIMIT
 from .config import Settings
 from .db import Database
+from .operations import RecommendationMonitor, database_services
 from .responses import ErrorReply
-from .security import LoginLimiter
+from .security import AuthLimiter
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +51,9 @@ def create_app(settings=None, analytics=None):
     app.state.settings = settings
     app.state.db = Database(settings)
     app.state.analytics = analytics or Analytics(settings)
-    app.state.login_limiter = LoginLimiter()
+    app.state.login_limiter = AuthLimiter(10, "登录尝试过多，请五分钟后重试")
+    app.state.registration_limiter = AuthLimiter(5, "注册尝试过多，请五分钟后重试")
+    app.state.recommendation_monitor = RecommendationMonitor()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.allowed_origins,
@@ -68,15 +72,26 @@ def create_app(settings=None, analytics=None):
                 return error_response(request, 403, "请求来源不在允许列表中")
             limit = (
                 (settings.upload_limit_mb + 1) * 1024 * 1024
-                if request.url.path == "/api/v1/datasets/import"
+                if request.url.path in {"/api/v1/datasets/import", "/api/v1/datasets/inspect"}
                 else 1024 * 1024
             )
+            if request.url.path.startswith("/api/v1/datasets/") and request.url.path.endswith("/catalog"):
+                limit = CATALOG_LIMIT + 1024**2
             try:
                 if int(request.headers.get("content-length", "0")) > limit:
                     return error_response(request, 413, "请求体超过当前接口限制")
             except ValueError:
                 return error_response(request, 400, "Content-Length 无效")
-        response = await call_next(request)
+        observe = request.method == "GET" and request.url.path == "/api/v1/recommendations"
+        started = perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            if observe:
+                app.state.recommendation_monitor.record(perf_counter() - started, 500)
+            raise
+        if observe and (response.status_code < 400 or response.status_code >= 500):
+            app.state.recommendation_monitor.record(perf_counter() - started, response.status_code)
         response.headers["X-Request-ID"] = request.state.request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cache-Control"] = "no-store"
@@ -109,17 +124,7 @@ def create_app(settings=None, analytics=None):
 
     @app.get("/api/health", tags=["运行状态"])
     def health():
-        status = {"mysql": False, "clickhouse": False}
-        try:
-            with app.state.db.engine.connect() as connection:
-                connection.execute(text("SELECT 1"))
-            status["mysql"] = True
-        except Exception:
-            pass
-        try:
-            status["clickhouse"] = app.state.analytics.ping()
-        except Exception:
-            pass
+        status = database_services(app.state)
         return JSONResponse(
             {"status": "ready" if all(status.values()) else "degraded", "services": status},
             status_code=200 if all(status.values()) else 503,

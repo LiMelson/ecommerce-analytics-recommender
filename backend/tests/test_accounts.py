@@ -23,6 +23,30 @@ def test_auth_required_and_password_never_returned(client, admin, app):
         assert TEST_PASSWORD not in account.password_hash
 
 
+def test_self_registration_creates_private_analyst_session(client, app):
+    body = {"username": "new-analyst", "name": "新同学", "password": TEST_PASSWORD}
+    assert client.post("/api/v1/auth/register", json={**body, "role_id": "admin"}).status_code == 422
+    assert (
+        client.post("/api/v1/auth/register", json=body, headers={"Origin": "https://untrusted.invalid"}).status_code
+        == 403
+    )
+    response = client.post("/api/v1/auth/register", json=body)
+    assert response.status_code == 201, response.text
+    assert "HttpOnly" in response.headers["set-cookie"]
+    assert response.json()["account"]["role_id"] == "analyst"
+    assert "数据导入" in response.json()["permissions"]
+    assert "账号管理" not in response.json()["permissions"]
+    assert TEST_PASSWORD not in response.text
+    assert client.get("/api/v1/auth/me").json()["account"]["id"] == body["username"]
+    assert client.get("/api/v1/accounts").status_code == 403
+    assert client.get("/api/v1/datasets").json()["items"] == []
+    for _ in range(4):
+        assert client.post("/api/v1/auth/register", json=body).status_code == 409
+    assert client.post("/api/v1/auth/register", json=body).status_code == 429
+    with TestClient(app) as returning:
+        assert login(returning, body["username"])["account"]["name"] == body["name"]
+
+
 def test_csrf_and_origin_are_enforced(admin):
     body = {"type": "问题反馈", "content": "check"}
     csrf = admin.headers.pop("X-CSRF-Token")

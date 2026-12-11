@@ -30,15 +30,7 @@ def session_json(db, account, csrf):
     return {"account": account_json(account, role.name), "permissions": role.permissions, "csrf_token": csrf}
 
 
-@router.post("/auth/login", response_model=o.Session)
-def login(body: s.Login, request: Request, response: Response, db=Depends(get_db)):
-    request.app.state.login_limiter.check(request.client.host if request.client else "local")
-    account = db.get(Account, body.username)
-    valid = PASSWORDS.verify(body.password, account.password_hash if account else DUMMY_HASH)
-    if not valid or not account or not account.enabled:
-        audit(db, body.username[:30], "系统", "登录失败", "账号、密码不正确或账号已停用", "失败")
-        db.commit()
-        raise HTTPException(401, "账号、密码不正确或账号已停用")
+def start_session(db, account, request, response):
     token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     settings = request.app.state.settings
     ttl = settings.session_hours * 3600
@@ -48,12 +40,43 @@ def login(body: s.Login, request: Request, response: Response, db=Depends(get_db
             token_hash=token_hash(token), account_id=account.username, csrf=csrf, expires_at=int(time.time()) + ttl
         )
     )
-    audit(db, account.username, "系统", "登录")
     db.commit()
     response.set_cookie(
         COOKIE, token, max_age=ttl, httponly=True, secure=settings.cookie_secure, samesite="lax", path="/api"
     )
     return session_json(db, account, csrf)
+
+
+@router.post("/auth/login", response_model=o.Session)
+def login(body: s.Login, request: Request, response: Response, db=Depends(get_db)):
+    request.app.state.login_limiter.check(request.client.host if request.client else "local")
+    account = db.get(Account, body.username)
+    valid = PASSWORDS.verify(body.password, account.password_hash if account else DUMMY_HASH)
+    if not valid or not account or not account.enabled:
+        audit(db, body.username[:30], "系统", "登录失败", "账号、密码不正确或账号已停用", "失败")
+        db.commit()
+        raise HTTPException(401, "账号、密码不正确或账号已停用")
+    audit(db, account.username, "系统", "登录")
+    return start_session(db, account, request, response)
+
+
+@router.post("/auth/register", status_code=201, response_model=o.Session)
+def register(body: s.Registration, request: Request, response: Response, db=Depends(get_db)):
+    request.app.state.registration_limiter.check(request.client.host if request.client else "local")
+    if db.get(Account, body.username):
+        raise HTTPException(409, "该账号已被使用，请换一个账号")
+    account = Account(
+        username=body.username, name=body.name, password_hash=PASSWORDS.hash(body.password), role_id="analyst"
+    )
+    db.add(account)
+    audit(db, body.username, "系统管理", "自助注册")
+    try:
+        return start_session(db, account, request, response)
+    except IntegrityError:
+        db.rollback()
+        if db.get(Account, body.username):
+            raise HTTPException(409, "该账号已被使用，请换一个账号") from None
+        raise
 
 
 @router.get("/auth/me", response_model=o.Session)
@@ -180,11 +203,10 @@ def update_role(role_id: str, body: s.RoleUpdate, user=Depends(require("账号�
         raise HTTPException(422, "包含未知权限")
     if "数据概览" not in body.permissions:
         raise HTTPException(409, "所有角色至少保留数据概览权限")
-    # Management rights belong exclusively to administrators.
-    if role_id == "admin" and set(body.permissions) != set(PERMISSIONS):
-        raise HTTPException(409, "管理员保留全部系统权限")
-    if role_id != "admin" and "账号管理" in body.permissions:
-        raise HTTPException(409, "账号管理权限只授予管理员")
+    if role_id in {"admin", "developer"} and set(body.permissions) != set(DEFAULT_ROLES[role_id][1]):
+        raise HTTPException(409, "管理员与开发者的内置权限固定")
+    if role_id not in {"admin", "developer"} and "账号管理" in body.permissions:
+        raise HTTPException(409, "账号管理权限只授予管理员和开发者")
     role.permissions = [p for p in PERMISSIONS if p in body.permissions]
     audit(db, user["account"].username, "系统管理", "修改角色权限", role.name)
     db.commit()

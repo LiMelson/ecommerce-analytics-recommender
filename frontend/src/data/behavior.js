@@ -1,8 +1,13 @@
 export const behaviorLabels = { pv: '浏览', fav: '收藏', cart: '加购', buy: '购买' };
 export const categoryNames = { '982926': '数码配件', '154040': '户外运动', '4391936': '居家生活', '800581': '图书文具', '4757812': '咖啡茶饮', '4357323': '个护清洁' };
 export const behaviorColors = { pv: '#407fac', fav: '#75b6a0', cart: '#d8a24d', buy: '#9980be' };
-export const labelCategory = id => `类目 ${id}`;
+export function labelCategory(id, sample = false) {
+  if (!id) return '未分类';
+  if (sample && Object.hasOwn(categoryNames, id)) return categoryNames[id];
+  return String(id);
+}
 export const number = n => Number(n || 0).toLocaleString('zh-CN');
+export const formatModelScore = score => Number.isFinite(score) ? (score * 100).toFixed(1) : '未提供';
 export const dayOf = t => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(t);
 export const dateTime = t => new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(t);
 

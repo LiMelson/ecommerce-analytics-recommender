@@ -1,26 +1,40 @@
 """Durable SQL job queue; run separately: python -m app.worker."""
 
+import argparse
 import csv
 import logging
 import time
-from pathlib import Path
+from threading import Event, Thread
+from uuid import uuid4
 
 from sqlalchemy import select
 
 from .analytics import Analytics
+from .common import workspace_setting
 from .config import Settings
 from .db import Database
-from .importing import ImportValidationError, file_hash, records
-from .models import AppSetting, Dataset, Job, audit, now
+from .importing import ImportValidationError, file_hash, import_job_source, records
+from .ingestion import (
+    check_import_quality,
+    cleaned_records,
+    import_reject_path,
+    new_import_report,
+    reject_writer,
+    update_rejected_ratio,
+)
+from .job_recovery import OPERATIONAL_MESSAGE, fail_job, recover_abandoned_jobs
+from .models import Dataset, Job, audit, now
+from .operations import worker_heartbeat
+from .training import enqueue_training, train_job
 
 logger = logging.getLogger(__name__)
 
 
-def claim(db_factory):
+def claim(db_factory, *, training=False, worker_id=None):
     with db_factory() as db:
         job = db.scalar(
             select(Job)
-            .where(Job.status == "queued")
+            .where(Job.status == "queued", Job.kind == "train" if training else Job.kind != "train")
             .order_by(Job.created_at, Job.id)
             .with_for_update(skip_locked=True)
             .limit(1)
@@ -29,6 +43,13 @@ def claim(db_factory):
             return None
         job.status = "running"
         job.updated_at = now()
+        job.payload = {
+            **job.payload,
+            "started_at": job.updated_at,
+            "stage": {"import": "validating", "export": "exporting", "train": "snapshot"}[job.kind],
+        }
+        if worker_id:
+            job.payload = {**job.payload, "worker_id": worker_id}
         if job.kind == "import":
             db.get(Dataset, job.dataset_id).status = "importing"
         db.commit()
@@ -42,70 +63,115 @@ def run_job(job_id, db_factory, analytics, settings):
             return
         dataset_id, payload, actor, kind = job.dataset_id, job.payload, job.created_by, job.kind
 
-    def heartbeat(count=None):
+    def heartbeat(count=None, *, stage=None, total_rows=None):
         with db_factory() as db:
-            job = db.get(Job, job_id)
+            job = db.get(Job, job_id, with_for_update=True)
             if job.status != "running":
                 raise ImportValidationError("任务已被结束，请重新提交")
             job.updated_at = now()
             if count is not None:
                 job.processed_rows = count
+            if stage is not None or total_rows is not None:
+                progress = dict(job.payload)
+                if stage is not None:
+                    progress["stage"] = stage
+                if total_rows is not None:
+                    progress["total_rows"] = total_rows
+                job.payload = progress
             db.commit()
 
+    report = None
     try:
+        with db_factory() as db:
+            if db.get(Dataset, dataset_id).created_by != actor:
+                raise ImportValidationError("任务与数据集账号不一致")
         if kind == "export":
             export_file(job_id, dataset_id, payload, db_factory, analytics, settings, heartbeat)
             return
-        path = Path(payload["path"]).resolve()
-        inbox = (settings.instance_dir / "inbox").resolve()
-        if not path.is_relative_to(inbox) or not path.is_file():
-            raise ImportValidationError("导入文件不存在或不在指定目录内")
-        stat = path.stat()
-        if stat.st_size != payload["size"] or stat.st_mtime_ns != payload["mtime_ns"]:
-            raise ImportValidationError("文件在排队期间发生变化，请重新提交")
+        if kind == "train":
+            train_job(job_id, db_factory, analytics, settings, heartbeat)
+            return
+        path = import_job_source(settings, actor, payload)
+        heartbeat(stage="validating")
         checksum = file_hash(path)
         batch, count = [], 0
-        for sequence, record in records(path, settings.import_batch_size):
-            batch.append([dataset_id, sequence, *record])
-            count = sequence
-            if len(batch) >= settings.import_batch_size:
-                analytics.insert(batch)
-                batch = []
-                heartbeat(count)
+        options = payload.get("options", {})
+        if options.get("clean"):
+            report = new_import_report(options)
+        heartbeat(stage="loading")
+        with reject_writer(import_reject_path(settings, job_id)) as log_rejection:
+            parsed = (
+                cleaned_records(path, settings.import_batch_size, options, report, log_rejection)
+                if report is not None
+                else records(path, settings.import_batch_size)
+            )
+            for sequence, record in parsed:
+                batch.append([dataset_id, sequence, *record])
+                count += 1
+                if len(batch) >= settings.import_batch_size:
+                    analytics.insert(batch)
+                    if report is not None:
+                        report["written"] = count
+                    batch = []
+                    heartbeat(count)
+        if report is not None:
+            check_import_quality(report)
         if batch:
             analytics.insert(batch)
+            if report is not None:
+                report["written"] = count
         if not count:
             raise ImportValidationError("文件没有行为记录")
-        if path.stat().st_mtime_ns != stat.st_mtime_ns or path.stat().st_size != stat.st_size:
-            raise ImportValidationError("文件在读取期间发生变化，请重新提交")
-        heartbeat(count)
+        import_job_source(settings, actor, payload)
+        heartbeat(count, stage="summarizing", total_rows=count)
         summary = analytics.summarize(dataset_id, heartbeat)
+        if report is not None:
+            summary["import_report"] = report
         with db_factory() as db:
-            dataset, job = db.get(Dataset, dataset_id), db.get(Job, job_id)
+            job = db.get(Job, job_id, with_for_update=True)
+            dataset = db.get(Dataset, dataset_id)
             if job.status != "running":
                 raise ImportValidationError("任务已被结束，不发布此版本")
             dataset.status, dataset.row_count, dataset.sha256 = "ready", count, checksum
             dataset.start_ms, dataset.end_ms, dataset.summary = summary["start_ms"], summary["end_ms"], summary
-            setting = db.scalar(select(AppSetting).where(AppSetting.key == "active_dataset").with_for_update())
-            if payload["activate"] and setting and setting.value == payload["previous_active"]:
-                setting.value = dataset_id
+            if payload["activate"]:
+                setting = workspace_setting(db, actor, "active_dataset", write=True)
+                if setting.value == payload["previous_active"]:
+                    setting.value = dataset_id
             job.status, job.processed_rows, job.updated_at = "ready", count, now()
-            audit(db, actor, "数据管理", "导入完成", f"数据集 {dataset_id}；{count} 条；原样保留重复事件")
+            if report is not None:
+                job.payload = {**job.payload, "import_report": report}
+            train = enqueue_training(db, dataset, related_job_id=job.id)
+            job.payload = {**job.payload, "related_job_id": train.id}
+            audit(
+                db,
+                actor,
+                "数据管理",
+                "导入完成",
+                f"数据集 {dataset_id}；{count} 条；跳过 {report['rejected'] if report else 0} 条",
+            )
             db.commit()
     except Exception as exc:
-        logger.exception("Job failed: %s", job_id)
-        error = str(exc) if isinstance(exc, ImportValidationError) else "数据库或文件处理失败，请查看本地 worker 日志"
+        if isinstance(exc, ImportValidationError):
+            code = "source_invalid" if exc.reason == "source_invalid" else "validation"
+            error = str(exc)
+            logger.warning("Job rejected: %s (%s)", job_id, exc.reason)
+        else:
+            code, error = "operational", OPERATIONAL_MESSAGE
+            logger.exception("Job failed: %s", job_id)
         with db_factory() as db:
-            job = db.get(Job, job_id)
-            job.status, job.error, job.updated_at = "failed", error[:1000], now()
-            if kind == "import":
-                db.get(Dataset, dataset_id).status = "failed"
-            audit(db, actor, "数据管理", "任务失败", f"{job_id}；{error}", "失败")
+            job = db.get(Job, job_id, with_for_update=True)
+            if job.status != "running":
+                return
+            if report is not None:
+                update_rejected_ratio(report)
+                job.payload = {**job.payload, "import_report": report}
+            fail_job(db, job, code, error)
             db.commit()
 
 
 def export_file(job_id, dataset_id, payload, db_factory, analytics, settings, heartbeat):
-    # Exports are bounded; training consumes original Parquet, not web downloads.
+    # Web exports are bounded independently of training snapshots.
     root = settings.instance_dir / "exports"
     root.mkdir(parents=True, exist_ok=True)
     path = root / f"{job_id}.csv"
@@ -137,7 +203,7 @@ def export_file(job_id, dataset_id, payload, db_factory, analytics, settings, he
                     if count % 10000 == 0:
                         heartbeat(count)
         with db_factory() as db:
-            job = db.get(Job, job_id)
+            job = db.get(Job, job_id, with_for_update=True)
             if job.status != "running":
                 raise ImportValidationError("任务已被结束，不发布导出文件")
             job.status, job.processed_rows, job.updated_at = "ready", count, now()
@@ -148,23 +214,58 @@ def export_file(job_id, dataset_id, payload, db_factory, analytics, settings, he
         raise
 
 
+def publish_worker_health(db_factory, training, worker_id, assignment, stop):
+    last_recovery = float("-inf")
+    while not stop.is_set():
+        try:
+            worker_heartbeat(db_factory, training, worker_id, job_id=assignment["job_id"])
+        except Exception:
+            logger.exception("Worker heartbeat unavailable")
+        else:
+            tick = time.monotonic()
+            if tick - last_recovery >= 30:
+                last_recovery = tick
+                try:
+                    if recovered := recover_abandoned_jobs(db_factory, training=training):
+                        logger.info("Recovered %s interrupted jobs", recovered)
+                except Exception:
+                    logger.exception("Interrupted job recovery unavailable")
+        stop.wait(10)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--training", action="store_true", help="Process only model training jobs")
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     settings = Settings()
     database, analytics = Database(settings), Analytics(settings)
-    logger.info("Worker ready (one durable job at a time)")
-    while True:
-        try:
-            job_id = claim(database.session)
-            if job_id:
-                run_job(job_id, database.session, analytics, settings)
-            else:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            return
-        except Exception:
-            logger.exception("Queue unavailable; retrying")
-            time.sleep(5)
+    logger.info("Worker ready (%s jobs)", "training" if args.training else "import/export")
+    worker_id = uuid4().hex
+    stop = Event()
+    assignment = {"job_id": None}
+    Thread(
+        target=publish_worker_health, args=(database.session, args.training, worker_id, assignment, stop), daemon=True
+    ).start()
+    try:
+        while True:
+            try:
+                job_id = claim(database.session, training=args.training, worker_id=worker_id)
+                if job_id:
+                    assignment["job_id"] = job_id
+                    try:
+                        run_job(job_id, database.session, analytics, settings)
+                    finally:
+                        assignment["job_id"] = None
+                else:
+                    time.sleep(1)
+            except Exception:
+                logger.exception("Queue unavailable; retrying")
+                time.sleep(5)
+    except KeyboardInterrupt:
+        return
+    finally:
+        stop.set()
 
 
 if __name__ == "__main__":

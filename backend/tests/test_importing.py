@@ -1,4 +1,6 @@
 import pytest
+from conftest import TEST_PASSWORD
+from fastapi.testclient import TestClient
 
 from app.importing import ImportValidationError, parse_record, records, safe_inbox
 from app.models import AppSetting, Dataset, Job
@@ -64,7 +66,7 @@ def test_queued_job_claimed_once_and_only_owner_can_read(admin, app):
     assert admin.post(f"/api/v1/jobs/{result['job']['id']}/recover").status_code == 409
 
 
-def test_incompatible_model_and_no_fake_recommendations(admin, app):
+def test_each_dataset_tracks_its_own_active_model(admin, app):
     with app.state.db.session() as db:
         dataset = Dataset(name="unit", filename="unit.csv", created_by="admin", status="ready", start_ms=1, end_ms=2)
         db.add(dataset)
@@ -86,18 +88,30 @@ def test_incompatible_model_and_no_fake_recommendations(admin, app):
         db.flush()
         db.get(AppSetting, "active_dataset").value = newer.id
         db.commit()
-    assert admin.get("/api/v1/models/active").json()["status"] == "incompatible"
-    assert admin.get("/api/v1/recommendations?user_id=u1").status_code == 409
+    assert admin.get("/api/v1/models/active").json()["status"] == "training_required"
+    assert admin.get("/api/v1/recommendations?user_id=u1").status_code == 503
+    queue = admin.post(f"/api/v1/datasets/{newer.id}/train")
+    assert queue.status_code == 202
+    assert admin.post(f"/api/v1/datasets/{newer.id}/train").json()["id"] == queue.json()["id"]
+    assert admin.get("/api/v1/models/active").json()["status"] == "queued"
+    assert admin.post(f"/api/v1/datasets/{dataset_id}/activate").status_code == 200
+    assert admin.get("/api/v1/models/active").json()["model"]["id"] == "model1"
 
 
 def test_server_file_listing_and_boundary(admin, app):
-    root = app.state.settings.instance_dir / "inbox"
-    root.mkdir()
+    inbox = app.state.settings.instance_dir / "inbox"
+    root = inbox / "accounts" / "admin"
+    root.mkdir(parents=True)
     (root / "dataset.csv").write_text(HEADER, encoding="utf-8")
     (root / "unrelated.txt").write_text("not dataset")
+    (inbox / "legacy.csv").write_text(HEADER, encoding="utf-8")
     response = admin.get("/api/v1/datasets/inbox")
     assert response.status_code == 200
     assert [item["relative_path"] for item in response.json()["items"]] == ["dataset.csv"]
+    assert admin.get("/api/v1/datasets/inbox/inspect?relative_path=dataset.csv").json()[
+        "columns"
+    ] == HEADER.strip().split(",")
+    assert admin.get("/api/v1/datasets/inbox/inspect?relative_path=legacy.csv").status_code == 422
     assert admin.post("/api/v1/datasets/import-local", json={"relative_path": "../.env"}).status_code == 422
     assert (
         admin.post(
@@ -106,6 +120,22 @@ def test_server_file_listing_and_boundary(admin, app):
         == 422
     )
     assert admin.post("/api/v1/datasets/import-local", json={"relative_path": "C:/outside/data.csv"}).status_code == 422
+
+    with TestClient(app) as analyst:
+        registration = analyst.post(
+            "/api/v1/auth/register", json={"username": "analyst", "name": "分析员", "password": TEST_PASSWORD}
+        )
+        assert registration.status_code == 201
+        analyst.headers["X-CSRF-Token"] = registration.json()["csrf_token"]
+        assert analyst.get("/api/v1/datasets/inbox").json()["items"] == []
+        assert analyst.get("/api/v1/datasets/inbox/inspect?relative_path=dataset.csv").status_code == 422
+        (inbox / "accounts" / "analyst" / "my-data.csv").write_text(HEADER + "u,p,c,pv,1793462400\n", encoding="utf-8")
+        assert analyst.get("/api/v1/datasets/inbox/inspect?relative_path=my-data.csv").status_code == 200
+        imported = analyst.post(
+            "/api/v1/datasets/import-local", json={"relative_path": "my-data.csv", "activate": False}
+        )
+        assert imported.status_code == 202, imported.text
+        assert admin.get(f"/api/v1/jobs/{imported.json()['job']['id']}").status_code == 404
 
 
 def test_recovered_job_cannot_publish_late_result(admin, app):

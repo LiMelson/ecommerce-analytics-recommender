@@ -15,6 +15,7 @@ DUMMY_HASH = PASSWORDS.hash(secrets.token_urlsafe(24))
 PERMISSIONS = ["数据概览", "行为分析", "推荐查看", "数据导入", "任务管理", "账号管理"]
 DEFAULT_ROLES = {
     "admin": ("管理员", PERMISSIONS),
+    "developer": ("开发者", ["数据概览", "账号管理"]),
     "analyst": ("分析员", PERMISSIONS[:4]),
     "viewer": ("访客", PERMISSIONS[:3]),
 }
@@ -25,10 +26,12 @@ def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-class LoginLimiter:
+class AuthLimiter:
     """Bounded per-process limiter; deploy one API process or add a shared limiter."""
 
-    def __init__(self):
+    def __init__(self, limit, message):
+        self.limit = limit
+        self.message = message
         self.entries = OrderedDict()
         self.lock = Lock()
 
@@ -36,9 +39,9 @@ class LoginLimiter:
         with self.lock:
             now = time.time()
             attempts = [t for t in self.entries.pop(key, []) if t > now - 300]
-            if len(attempts) >= 10:
+            if len(attempts) >= self.limit:
                 self.entries[key] = attempts
-                raise HTTPException(429, "登录尝试过多，请五分钟后重试")
+                raise HTTPException(429, self.message)
             self.entries[key] = attempts + [now]
             while len(self.entries) > 4096:
                 self.entries.popitem(last=False)

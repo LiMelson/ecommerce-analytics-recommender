@@ -2,7 +2,7 @@ import time
 import uuid
 
 from sqlalchemy import JSON, BigInteger, Boolean, ForeignKey, Index, Integer, String, Text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
 
@@ -60,6 +60,15 @@ class Dataset(Base):
     created_at: Mapped[int] = mapped_column(BigInteger, default=now)
 
 
+class CatalogItem(Base):
+    __tablename__ = "catalog_items"
+    dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"), primary_key=True)
+    item_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    image_url: Mapped[str] = mapped_column(String(500))
+    available: Mapped[bool] = mapped_column(Boolean)
+
+
 class Job(Base):
     __tablename__ = "jobs"
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)
@@ -72,6 +81,7 @@ class Job(Base):
     error: Mapped[str] = mapped_column(String(1000), default="")
     created_at: Mapped[int] = mapped_column(BigInteger, default=now)
     updated_at: Mapped[int] = mapped_column(BigInteger, default=now)
+    dataset: Mapped[Dataset] = relationship()
     __table_args__ = (Index("ix_jobs_status_created", "status", "created_at"),)
 
 
@@ -112,6 +122,20 @@ class ModelVersion(Base):
     note: Mapped[str] = mapped_column(String(500), default="")
     created_by: Mapped[str] = mapped_column(ForeignKey("accounts.username"))
     created_at: Mapped[int] = mapped_column(BigInteger, default=now)
+
+
+class RecommendationRun(Base):
+    __tablename__ = "recommendation_runs"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)
+    dataset_id: Mapped[str] = mapped_column(ForeignKey("datasets.id"))
+    created_by: Mapped[str] = mapped_column(ForeignKey("accounts.username"))
+    user_id: Mapped[str] = mapped_column(String(128))
+    model_version: Mapped[str] = mapped_column(String(64))
+    items: Mapped[list] = mapped_column(JSON)
+    feedback: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    reviewed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, default=now)
+    __table_args__ = (Index("ix_recommendation_runs_dataset_created", "dataset_id", "created_at", "id"),)
 
 
 def audit(db, actor, module, action, detail="", status="成功"):

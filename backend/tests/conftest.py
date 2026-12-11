@@ -18,7 +18,10 @@ class FakeAnalytics:
 @pytest.fixture
 def app(tmp_path):
     settings = Settings(
-        database_url=f"sqlite:///{tmp_path / 'test.db'}", instance_dir=tmp_path, allowed_origins=["http://testserver"]
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        instance_dir=tmp_path,
+        allowed_origins=["http://testserver"],
+        recommender_url="",
     )
     app = create_app(settings, FakeAnalytics())
     Base.metadata.create_all(app.state.db.engine)

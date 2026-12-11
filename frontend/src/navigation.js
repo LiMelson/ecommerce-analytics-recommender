@@ -1,3 +1,5 @@
+export const guideHref = `${import.meta.env.BASE_URL}guide/`;
+
 export const navigation = [
   { id: 'home', title: '首页', icon: 'House', description: '用户行为概览与工作空间' },
   { id: 'screen', title: '数据大屏', icon: 'PanelsTopLeft', description: '集中查看核心指标、行为趋势与购买排行' },

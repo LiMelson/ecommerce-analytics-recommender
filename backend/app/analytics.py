@@ -4,10 +4,23 @@ from contextlib import contextmanager
 from datetime import timedelta
 
 import clickhouse_connect
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from .common import ms_day
 
 RAW_COLUMNS = ["dataset_id", "sequence", "user_id", "item_id", "category_id", "behavior_type", "event_time_ms"]
+TRAINING_SCHEMA = pa.schema(
+    [
+        pa.field("user_id", pa.string(), nullable=False),
+        pa.field("item_id", pa.string(), nullable=False),
+        pa.field("category_id", pa.string(), nullable=False),
+        pa.field("behavior_type", pa.string(), nullable=False),
+        pa.field("event_time", pa.int64(), nullable=False),
+    ]
+)
+TRAINING_BLOCK_ROWS = 65_536
+HEATMAP_DAYS = 28
 RF = """multiIf(buy=0, '潜在转化用户',
     intDiv({reference:UInt64}-last_buy_ms,86400000)<=2 AND buy>=12, '高频活跃用户',
     intDiv({reference:UInt64}-last_buy_ms,86400000)<=2, '近期购买用户',
@@ -89,6 +102,27 @@ class Analytics:
             # A failed batch makes the entire unpublished dataset fail. It is never retried in place.
             client.insert("behavior_events", records, column_names=RAW_COLUMNS)
 
+    def write_training_snapshot(self, dataset_id, path, heartbeat):
+        count = 0
+        with (
+            self.client() as client,
+            pq.ParquetWriter(path, TRAINING_SCHEMA, compression="zstd") as writer,
+            client.query_arrow_stream(
+                """SELECT user_id,item_id,category_id,toString(behavior_type) AS behavior_type,
+                toInt64(event_time_ms) AS event_time
+                FROM behavior_events WHERE dataset_id={dataset:String}
+                ORDER BY dataset_id,event_date,user_id,event_time_ms,sequence""",
+                parameters={"dataset": dataset_id},
+                settings={"max_block_size": TRAINING_BLOCK_ROWS},
+                use_strings=True,
+            ) as stream,
+        ):
+            for block in stream:
+                writer.write_batch(block, row_group_size=TRAINING_BLOCK_ROWS)
+                count += block.num_rows
+                heartbeat(count)
+        return count
+
     def summarize(self, dataset_id, heartbeat=lambda: None):
         p = {"dataset": dataset_id}
         counts = "countIf(behavior_type='pv'),countIf(behavior_type='fav'),countIf(behavior_type='cart'),countIf(behavior_type='buy')"
@@ -161,6 +195,26 @@ class Analytics:
             )
             by_hour = {r["hour"]: r for r in rows}
             return [by_hour.get(i, {"hour": i, "pv": 0, "fav": 0, "cart": 0, "buy": 0}) for i in range(24)]
+        if metric == "heatmap":
+            if dataset.start_ms is None or dataset.end_ms is None:
+                return []
+            end = ms_day(dataset.end_ms)
+            start = max(ms_day(dataset.start_ms), end - timedelta(days=HEATMAP_DAYS - 1))
+            rows = self.query(
+                """SELECT event_date day,toHour(toTimeZone(event_time,'Asia/Shanghai')) hour,
+                countIf(behavior_type='pv') pv,countIf(behavior_type='buy') buy
+                FROM behavior_events WHERE dataset_id={dataset:String}
+                AND event_date BETWEEN {start:Date} AND {end:Date}
+                AND behavior_type IN ('pv','buy') GROUP BY day,hour""",
+                {"dataset": dataset.id, "start": start, "end": end},
+            )
+            counts = {(row["day"], row["hour"]): row for row in rows}
+            days = (start + timedelta(days=offset) for offset in range((end - start).days + 1))
+            return [
+                counts.get((day, hour), {"day": day, "hour": hour, "pv": 0, "buy": 0})
+                for day in days
+                for hour in range(24)
+            ]
         if metric == "funnel":
             return dataset.summary.get("funnel", [])
         if metric == "rf":
@@ -213,6 +267,14 @@ class Analytics:
         for row in rows:
             row["counts"] = {k: row.pop(k) for k in ("pv", "fav", "cart", "buy")}
         return {"items": rows, "total": total, "page": page, "page_size": page_size, "dataset_id": dataset.id}
+
+    def recommendation_users(self, dataset, prefix):
+        return self.query(
+            """SELECT user_id id,total interactions FROM user_stats
+            WHERE dataset_id={dataset:String} AND startsWith(user_id,{prefix:String})
+            ORDER BY user_id LIMIT 12""",
+            {"dataset": dataset.id, "prefix": prefix},
+        )
 
     def profile(self, dataset, user_id):
         p = {"dataset": dataset.id, "user": user_id, "reference": dataset.end_ms}

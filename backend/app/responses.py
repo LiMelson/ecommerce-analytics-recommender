@@ -3,7 +3,9 @@
 from datetime import date
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+from .schemas import CatalogRecommendationItem
 
 
 class Output(BaseModel):
@@ -73,13 +75,50 @@ class ActiveDataset(Output):
     dataset: Dataset | None
 
 
+class CatalogResult(Output):
+    items: int
+
+
+class ImportPreview(Output):
+    columns: list[str]
+    mapping: dict[str, str]
+    sample: list[dict[str, str]]
+    upload_id: str | None = None
+
+
+class ImportReport(Output):
+    read: int
+    written: int
+    rejected: int
+    examples: list[str]
+    mapping: dict[str, str]
+    canonical: bool
+    reason_counts: dict[str, int] = Field(default_factory=dict)
+    rejected_ratio: float = 0.0
+    scan_complete: bool | None = None
+    has_reject_file: bool = False
+    max_bad_rows: int = 0
+    max_bad_ratio: float = 0.0
+
+
 class Job(Output):
     id: str
-    kind: Literal["import", "export"]
+    kind: Literal["import", "export", "train"]
     status: Literal["queued", "running", "ready", "failed"]
     dataset_id: str
+    dataset_name: str
+    dataset_status: str
+    stage: str
+    started_at: int | None = None
+    related_job_id: str | None = None
+    total_rows: int | None = None
     processed_rows: int
     error: str
+    failure_code: Literal["interrupted", "operational", "source_invalid", "validation"] | None = None
+    can_retry: bool = False
+    retry_job_id: str | None = None
+    retry_of: str | None = None
+    import_report: ImportReport | None = None
     created_at: int
     updated_at: int
 
@@ -87,6 +126,51 @@ class Job(Output):
 class ImportResult(Output):
     dataset: Dataset
     job: Job
+
+
+class OperationsQueue(Output):
+    queued: int
+    running: int
+    ready: int
+    failed: int
+    oldest_seconds: int | None
+
+
+class RecommendationMetrics(Output):
+    requests: int
+    errors: int
+    p95_ms: float | None
+    window_seconds: int
+
+
+class RecommendationRunSummary(Output):
+    id: str
+    dataset_id: str
+    user_id: str
+    model_version: str
+    created_at: int
+    item_count: int
+    feedback: Literal["helpful", "unhelpful"] | None
+    reviewed_at: int | None
+
+
+class RecommendationRunDetail(RecommendationRunSummary):
+    items: list[CatalogRecommendationItem]
+
+
+class Operations(Output):
+    services: dict[str, Literal["ready", "offline", "error", "unconfigured"]]
+    queue: OperationsQueue
+    recommendations: RecommendationMetrics
+
+
+class RecommendationUser(Output):
+    id: str
+    interactions: int
+
+
+class RecommendationUsers(Output):
+    items: list[RecommendationUser]
 
 
 class Counts(Output):
@@ -171,9 +255,14 @@ class Model(Output):
     created_at: int
 
 
+class ModelVersions(Page[Model]):
+    active_model_id: str | None
+
+
 class ActiveModel(Output):
-    status: Literal["not_connected", "registered", "incompatible"]
+    status: Literal["not_connected", "training_required", "queued", "running", "failed", "registered"]
     model: Model | None
+    training_job: Job | None = None
 
 
 class Ok(Output):

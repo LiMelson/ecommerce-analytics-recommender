@@ -1,10 +1,13 @@
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
 ROOT = Path(__file__).resolve().parents[1]
+FileHash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+ProviderDatasetId = Annotated[str, Field(min_length=1, max_length=128)]
 
 
 class Settings(BaseSettings):
@@ -29,7 +32,9 @@ class Settings(BaseSettings):
     import_batch_size: int = Field(10000, ge=100, le=100000)
     query_timeout_seconds: int = Field(30, ge=1, le=300)
     instance_dir: Path = ROOT / "instance"
-    recommender_url: str = ""
+    recommender_url: str = "http://127.0.0.1:9001/predict"
+    recommender_python: Path | None = None
+    recommender_dataset_bindings: dict[FileHash, ProviderDatasetId] = Field(default_factory=dict)
 
     @field_validator("mysql_database", "clickhouse_database")
     @classmethod

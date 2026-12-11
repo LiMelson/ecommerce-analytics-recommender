@@ -2,6 +2,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .ingestion import MAX_BAD_RATIO, MAX_BAD_ROWS
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -19,17 +21,20 @@ class Login(StrictModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-class AccountCreate(StrictModel):
+class Registration(StrictModel):
     username: str = Field(pattern=r"^[a-z][a-z0-9_-]{2,29}$")
     name: str = Field(min_length=1, max_length=40)
     password: str = Field(min_length=10, max_length=128)
-    role_id: Literal["admin", "analyst", "viewer"] = "analyst"
+
+
+class AccountCreate(Registration):
+    role_id: Literal["admin", "developer", "analyst", "viewer"] = "analyst"
     enabled: bool = True
 
 
 class AccountUpdate(StrictModel):
     name: str = Field(min_length=1, max_length=40)
-    role_id: Literal["admin", "analyst", "viewer"]
+    role_id: Literal["admin", "developer", "analyst", "viewer"]
     enabled: bool
 
 
@@ -68,8 +73,23 @@ class MessageUpdate(StrictModel):
     done: bool
 
 
-class FileImport(StrictModel):
+class ImportOptions(StrictModel):
+    clean: bool = False
+    mapping: dict[str, str] = Field(default_factory=dict, max_length=5)
+    skip_invalid: bool = False
+    max_bad_rows: int = Field(default=MAX_BAD_ROWS, ge=0, le=10000)
+    max_bad_ratio: float = Field(default=MAX_BAD_RATIO, ge=0, le=1)
+
+
+class FileImport(ImportOptions):
     relative_path: str = Field(min_length=1, max_length=300)
+    name: str = Field(default="", max_length=100)
+    activate: bool = True
+
+
+class StagedImport(ImportOptions):
+    clean: Literal[True] = True
+    upload_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     name: str = Field(default="", max_length=100)
     activate: bool = True
 
@@ -95,3 +115,20 @@ class RecommendationResult(StrictModel):
     dataset_id: str
     model_version: str
     items: list[RecommendationItem] = Field(max_length=10)
+
+
+class CatalogRecommendationItem(RecommendationItem):
+    item_name: str | None = Field(default=None, max_length=200)
+    image_url: str | None = Field(default=None, max_length=500)
+
+
+class CatalogRecommendationResult(RecommendationResult):
+    items: list[CatalogRecommendationItem] = Field(max_length=10)
+
+
+class RecommendationRunResult(CatalogRecommendationResult):
+    run_id: str
+
+
+class RecommendationReview(StrictModel):
+    feedback: Literal["helpful", "unhelpful"] | None

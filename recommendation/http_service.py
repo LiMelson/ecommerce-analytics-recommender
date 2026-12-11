@@ -2,8 +2,11 @@
 
 import argparse
 import logging
+import re
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from typing import Annotated
 
@@ -18,6 +21,7 @@ from .assets import AssetError
 from .engine import RecommendationEngine
 
 DEFAULT_REGISTRY = Path(__file__).resolve().parents[1] / "artifacts/p0-rec-04a/release-assets/registry.json"
+DEFAULT_TRAINED_MODELS = Path(__file__).resolve().parents[1] / "backend/instance/recommendation"
 MAX_RESPONSE_BYTES = 1024 * 1024
 LOG = logging.getLogger("uvicorn.error")
 
@@ -73,16 +77,33 @@ def error_response(status, code, message):
     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
 
 
-def create_app(registry: Path = DEFAULT_REGISTRY) -> FastAPI:
-    fixed_registry = Path(registry).resolve()
+def create_app(registry: Path | None = DEFAULT_REGISTRY, trained_models: Path | None = None) -> FastAPI:
+    fixed_registry = Path(registry).resolve() if registry is not None else None
+    trained_root = trained_models.resolve() if trained_models is not None else None
+    load_lock = Lock()
+
+    @lru_cache(maxsize=2)
+    def load_trained(dataset, version):
+        if not re.fullmatch(r"[a-f0-9]{32}", dataset) or not re.fullmatch(r"itemcf_[a-f0-9]{32}", version):
+            raise AssetError("unknown_model", "Invalid website model identity")
+        registry_path = (trained_root / dataset / version / "registry.json").resolve()
+        if not registry_path.is_relative_to(trained_root) or not registry_path.is_file():
+            raise AssetError("unknown_model", "Website model is not published")
+        return RecommendationEngine.from_registry(registry_path)
 
     @asynccontextmanager
     async def lifespan(app):
         started = perf_counter()
         try:
-            engine = RecommendationEngine.from_registry(fixed_registry, preload=True)
+            engine = (
+                RecommendationEngine.from_registry(fixed_registry, preload=True)
+                if fixed_registry
+                else RecommendationEngine()
+            )
             versions = engine.versions()
-            if not versions or not all(engine.describe(version)["loaded"] for version in versions):
+            if (not versions and trained_root is None) or not all(
+                engine.describe(version)["loaded"] for version in versions
+            ):
                 raise AssetError("model_not_loaded", "Not all registered models were loaded")
         except AssetError as error:
             raise RuntimeError(f"Recommendation preload failed [{error.code}]: {error}") from error
@@ -95,6 +116,7 @@ def create_app(registry: Path = DEFAULT_REGISTRY) -> FastAPI:
         try:
             yield
         finally:
+            load_trained.cache_clear()
             app.state.ready = None
             app.state.engine = None
 
@@ -108,7 +130,11 @@ def create_app(registry: Path = DEFAULT_REGISTRY) -> FastAPI:
         if any(entry["type"] == "json_invalid" for entry in errors):
             return error_response(400, "invalid_json", "Request body must be valid JSON")
         if any(entry["type"] == "missing" for entry in errors):
-            return error_response(422, "missing_field", "user_id, dataset_id, model_version and limit are required")
+            return error_response(
+                422,
+                "missing_field",
+                "user_id, dataset_id, model_version and limit are required",
+            )
         for field in ("user_id", "limit"):
             if any(entry["loc"] == ("body", field) and entry["type"] != "extra_forbidden" for entry in errors):
                 code = "invalid_" + field
@@ -143,6 +169,9 @@ def create_app(registry: Path = DEFAULT_REGISTRY) -> FastAPI:
         if engine is None:
             return error_response(503, "model_not_loaded", "Recommendation service is not ready")
         try:
+            if trained_root is not None and payload.model_version not in engine.versions():
+                with load_lock:
+                    engine = load_trained(payload.dataset_id, payload.model_version)
             result, trace = engine.predict_with_trace(**payload.model_dump())
             body = PredictionResponse.model_validate(result).model_dump()
             response = JSONResponse(body)
@@ -158,7 +187,11 @@ def create_app(registry: Path = DEFAULT_REGISTRY) -> FastAPI:
             status, message = ENGINE_ERRORS.get(error.code, (500, "Recommendation inference failed"))
             if status >= 500:
                 LOG.error("Recommendation inference failed [%s]", error.code)
-            return error_response(status, error.code if error.code in ENGINE_ERRORS else "inference_error", message)
+            return error_response(
+                status,
+                error.code if error.code in ENGINE_ERRORS else "inference_error",
+                message,
+            )
         except Exception:
             LOG.exception("Unexpected recommendation inference failure")
             return error_response(500, "inference_error", "Recommendation inference failed")
@@ -168,13 +201,21 @@ def create_app(registry: Path = DEFAULT_REGISTRY) -> FastAPI:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
+    parser.add_argument("--registry", type=Path)
+    parser.add_argument("--trained-models", type=Path, default=DEFAULT_TRAINED_MODELS)
     parser.add_argument("--host", choices=("127.0.0.1", "::1"), default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9001, help="TCP port (0 selects a free local port)")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
-    uvicorn.run(create_app(args.registry), host=args.host, port=args.port, proxy_headers=False, access_log=False)
+    registry = args.registry or (DEFAULT_REGISTRY if DEFAULT_REGISTRY.is_file() else None)
+    uvicorn.run(
+        create_app(registry, args.trained_models),
+        host=args.host,
+        port=args.port,
+        proxy_headers=False,
+        access_log=False,
+    )
 
 
 if __name__ == "__main__":
