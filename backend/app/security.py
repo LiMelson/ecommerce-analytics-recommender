@@ -15,7 +15,6 @@ DUMMY_HASH = PASSWORDS.hash(secrets.token_urlsafe(24))
 PERMISSIONS = ["数据概览", "行为分析", "推荐查看", "数据导入", "任务管理", "账号管理"]
 DEFAULT_ROLES = {
     "admin": ("管理员", PERMISSIONS),
-    "developer": ("开发者", ["数据概览", "账号管理"]),
     "analyst": ("分析员", PERMISSIONS[:4]),
     "viewer": ("访客", PERMISSIONS[:3]),
 }

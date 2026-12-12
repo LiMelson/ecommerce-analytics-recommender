@@ -8036,7 +8036,6 @@
             "type": "string",
             "enum": [
               "admin",
-              "developer",
               "analyst",
               "viewer"
             ],
@@ -8070,7 +8069,6 @@
             "type": "string",
             "enum": [
               "admin",
-              "developer",
               "analyst",
               "viewer"
             ],

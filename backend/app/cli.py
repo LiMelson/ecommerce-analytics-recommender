@@ -11,8 +11,7 @@ from .auth import bootstrap
 from .config import ROOT, Settings
 from .db import Database
 from .importing import queue_import, safe_inbox
-from .models import Account, AppSetting, Role, audit
-from .security import DEFAULT_ROLES, PASSWORDS
+from .models import AppSetting
 
 
 def init_config():
@@ -66,7 +65,6 @@ def main():
     sub.add_parser("init-config")
     init = sub.add_parser("init")
     init.add_argument("--mysql-only", action="store_true")
-    sub.add_parser("create-developer", help="Create the local developer account with a generated password")
     imp = sub.add_parser("import-file")
     imp.add_argument("relative_path", help="File within backend/instance/inbox")
     imp.add_argument("--name", default="")
@@ -79,44 +77,11 @@ def main():
     settings = Settings()
     if args.command == "init":
         initialize(settings, args.mysql_only)
-    elif args.command == "create-developer":
-        create_developer(settings)
     else:
         path = safe_inbox(settings, args.relative_path)
         with Database(settings).session() as db:
             dataset, job = queue_import(db, "admin", path, args.name, not args.no_activate, args.demo)
             print("Queued dataset:", dataset.id, "job:", job.id)
-
-
-def create_developer(settings):
-    credentials = settings.instance_dir / "first-developer.txt"
-    settings.instance_dir.mkdir(parents=True, exist_ok=True)
-    with Database(settings).session() as db:
-        existing = db.get(Account, "developer")
-        if existing:
-            if existing.role_id != "developer" or not existing.enabled:
-                raise SystemExit("developer 账号已存在但角色或状态不同，请通过账号管理处理")
-            print("Developer account already exists")
-            return
-        password = secrets.token_urlsafe(24)
-        if not db.get(Role, "developer"):
-            name, permissions = DEFAULT_ROLES["developer"]
-            db.add(Role(id="developer", name=name, permissions=permissions))
-            db.flush()
-        db.add(
-            Account(username="developer", name="开发者", role_id="developer", password_hash=PASSWORDS.hash(password))
-        )
-        audit(db, "developer", "系统管理", "初始化开发者账号")
-        with credentials.open("x", encoding="utf-8") as file:
-            try:
-                file.write(f"本地首次登录信息\n账号：developer\n密码：{password}\n")
-                file.flush()
-                db.commit()
-            except Exception:
-                file.close()
-                credentials.unlink(missing_ok=True)
-                raise
-    print("Developer account created. Initial credentials saved locally:", credentials)
 
 
 if __name__ == "__main__":

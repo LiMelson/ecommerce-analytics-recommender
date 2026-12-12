@@ -28,13 +28,13 @@ class Registration(StrictModel):
 
 
 class AccountCreate(Registration):
-    role_id: Literal["admin", "developer", "analyst", "viewer"] = "analyst"
+    role_id: Literal["admin", "analyst", "viewer"] = "analyst"
     enabled: bool = True
 
 
 class AccountUpdate(StrictModel):
     name: str = Field(min_length=1, max_length=40)
-    role_id: Literal["admin", "developer", "analyst", "viewer"]
+    role_id: Literal["admin", "analyst", "viewer"]
     enabled: bool
 
 

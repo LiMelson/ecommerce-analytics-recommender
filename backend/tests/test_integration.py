@@ -208,17 +208,17 @@ def test_real_queue_claim_has_no_double_execution(real):
 def test_account_private_import_with_mapping_and_cleaning(real):
     app, admin = real
     admin_dataset = admin.get("/api/v1/datasets/active").json()["dataset"]["id"]
-    with TestClient(app) as other, TestClient(app) as developer:
-        for username, role in (("second-admin", "admin"), ("developer", "developer")):
+    with TestClient(app) as other, TestClient(app) as viewer:
+        for username, role in (("second-admin", "admin"), ("private-viewer", "viewer")):
             result = admin.post(
                 "/api/v1/accounts",
                 json={"username": username, "name": username, "role_id": role, "password": TEST_PASSWORD},
             )
             assert result.status_code == 201, result.text
         login(other, "second-admin")
-        login(developer, "developer")
-        assert developer.get("/api/v1/accounts").status_code == 200
-        assert developer.get("/api/v1/datasets").json()["total"] == 0
+        login(viewer, "private-viewer")
+        assert viewer.get("/api/v1/accounts").status_code == 403
+        assert viewer.get("/api/v1/datasets").json()["total"] == 0
         assert other.get("/api/v1/datasets/active").json() == {"dataset": None}
         assert other.get(f"/api/v1/overview?dataset_id={admin_dataset}").status_code == 404
 

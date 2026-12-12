@@ -375,7 +375,6 @@ const recommendationReasonLabels = new Map([
           ><label class="form-field"
             >角色<select v-model="accountForm.role_id" v-bind="errorAttrs('role_id')">
               <option value="admin">管理员</option>
-              <option value="developer">开发者</option>
               <option value="analyst">分析员</option>
               <option value="viewer">访客</option>
             </select></label

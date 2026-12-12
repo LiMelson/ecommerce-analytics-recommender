@@ -203,10 +203,10 @@ def update_role(role_id: str, body: s.RoleUpdate, user=Depends(require("账号�
         raise HTTPException(422, "包含未知权限")
     if "数据概览" not in body.permissions:
         raise HTTPException(409, "所有角色至少保留数据概览权限")
-    if role_id in {"admin", "developer"} and set(body.permissions) != set(DEFAULT_ROLES[role_id][1]):
-        raise HTTPException(409, "管理员与开发者的内置权限固定")
-    if role_id not in {"admin", "developer"} and "账号管理" in body.permissions:
-        raise HTTPException(409, "账号管理权限只授予管理员和开发者")
+    if role_id == "admin" and set(body.permissions) != set(DEFAULT_ROLES[role_id][1]):
+        raise HTTPException(409, "管理员的内置权限固定")
+    if role_id != "admin" and "账号管理" in body.permissions:
+        raise HTTPException(409, "账号管理权限只授予管理员")
     role.permissions = [p for p in PERMISSIONS if p in body.permissions]
     audit(db, user["account"].username, "系统管理", "修改角色权限", role.name)
     db.commit()
